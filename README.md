@@ -1,3 +1,8 @@
+> **Personal macOS research fork · 20 December 2026**
+> This branch captures a Freefall 0.3.0 setup. In local owner Drive, use **Esc twice** or Stop to interrupt. Moving the mouse does not take over. Older click targets can be accepted and pages with unresolved web focus can be shared. Keep sensitive windows and accounts out of the test environment.
+>
+> See [the tested setup and branch guide](docs/air-drive.md). The installation links below refer to upstream releases.
+
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/freefall-logo-dark.png">

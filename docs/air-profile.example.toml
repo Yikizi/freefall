@@ -1,0 +1,8 @@
+# Personal research profile. Review recording, storage and provider costs before opting in.
+# The running app supplies --app-provider chatgpt:gpt-6.3-astra --stt parakeet:v3.
+codex_effort = "low"
+max_turns = 2147483647
+max_seconds = 315360000.0
+log_sessions = true
+runs_dir = "runs"
+record_trials = true
