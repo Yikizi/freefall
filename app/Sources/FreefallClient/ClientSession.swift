@@ -3,6 +3,7 @@ import Foundation
 import FreefallCore
 
 public struct SessionConfig {
+    public var talkChord: Shortcut? = nil
     public var brainURL = URL(string: Freefall.defaultBrainURL)!
     /// Background (acting, pointer untouched) by default; Dry-run on request.
     public var mode: InputMode = .background
@@ -137,6 +138,7 @@ public final class ClientSession {
         config.interruptsOnInput && !takeoverPending && !stopped &&
             (planning || busy || !executor.held.isEmpty)
     }
+    private var monitorTask: String?
     var capturer: ScreenCapturer?
     var tap: UserInputTap?
     var history: FrameHistory
@@ -287,6 +289,7 @@ public final class ClientSession {
         if config.inputTap || config.mode == .drive {
             let t = UserInputTap(clock: clock)
             t.tolerance = config.takeoverTolerance
+            t.talkChord = config.talkChord
             t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
             t.onDecision = { [weak self] d, _ in
                 DispatchQueue.main.async { self?.userInput(d) }
@@ -580,6 +583,7 @@ public final class ClientSession {
 
     /// Push to talk pressed (not Live, which streams continuously).
     public func beginTalk() {
+        tap?.talkBegan()
         talk.begin(keeping: config.onDeviceSpeech != nil)
     }
 
@@ -587,6 +591,7 @@ public final class ClientSession {
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
     public func endAudio() {
+        tap?.talkEnded()
         talk.end()
         let p = Displays.pointer
         send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
@@ -945,6 +950,15 @@ public final class ClientSession {
         case EventType.taskUpdated:
             if let t = try? env.payload(TaskUpdated.self) {
                 if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
+                if config.mode == .drive && config.driveConsent && brainVerified && expectedBrainProof != nil {
+                    if t.state == "active" {
+                        monitorTask = t.task_id
+                        capturer?.setMonitoring(!stopped && (t.monitors ?? 0) > 0)
+                    } else if monitorTask == t.task_id {
+                        monitorTask = nil
+                        capturer?.setMonitoring(false)
+                    }
+                }
                 events.task(t)
             }
         case EventType.axQuery:
@@ -1276,6 +1290,13 @@ public final class ClientSession {
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
+            if let expected = cmd.monitor_app, Apps.frontmost?.localizedName != expected {
+                DispatchQueue.main.async {
+                    guard self.generation == ticket else { return }
+                    self.finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                }
+                return
+            }
             let out = backend.execute(command, mapping: mapping)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
@@ -1363,6 +1384,7 @@ public final class ClientSession {
 
     /// Cancel pending work, release held input, tell the brain.
     func halt(nack scope: NackScope?) {
+        capturer?.setMonitoring(false)
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop

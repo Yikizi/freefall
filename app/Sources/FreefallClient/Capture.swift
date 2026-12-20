@@ -450,6 +450,18 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private var monitoring = false
+
+    func setMonitoring(_ enabled: Bool) {
+        guard options.mode == .screen, let stream, monitoring != enabled else { return }
+        monitoring = enabled
+        let config = configuration(for: display)
+        if enabled { config.minimumFrameInterval = CMTime(value: 1, timescale: 30) }
+        stream.updateConfiguration(config) { [weak self] error in
+            if let error { self?.onLog?("Monitor capture rate: \(error.localizedDescription)") }
+        }
+    }
+
     public func stop() {
         if let o = drawObserver { NotificationCenter.default.removeObserver(o); drawObserver = nil }
         stopLock.lock()

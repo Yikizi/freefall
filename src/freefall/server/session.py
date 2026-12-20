@@ -273,7 +273,7 @@ class Session:
         self.modes = {"dry-run"}
         self.consent = False
         self._publish_lock = asyncio.Lock()
-        self._published_tasks: dict[int, tuple[str, bool, bool]] = {}
+        self._published_tasks: dict[int, tuple[str, bool, bool, str | None, int]] = {}
         self._last_note_id = 0
         self.serial = 0
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
@@ -294,6 +294,9 @@ class Session:
         # Tasks whose last run ended on a question to the user (public #1164):
         # MCP reports them as needing input, not completed.
         self.asked = set()
+        self.question = None
+        self.reply = asyncio.Event()
+        self.monitor_count = 0
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
         # When and after which command a line last moved keyboard focus
@@ -385,6 +388,7 @@ class Session:
         self.displays = {}  # display id -> session.create display info (origin, size in points)
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # {x, y} global points sent with the current request
+        self.trial = None
         self.telemetry = None  # also set by the bench for planner runs
         if getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
@@ -587,7 +591,7 @@ class Session:
         meta = {"client_ts": ts, "display": self.display}
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
-        self.ring.push(
+        accepted = self.ring.push(
             Frame(
                 payload,
                 w,
@@ -598,6 +602,13 @@ class Session:
             ),
             seq=seq,
         )
+        if (
+            self.trial is not None
+            and not self.stopping
+            and not self.guard_tripped()
+            and self.frame_hold(accepted) is None
+        ):
+            self.trial.frame(accepted)
 
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
@@ -641,6 +652,45 @@ class Session:
             except Exception:
                 raise exc from None
 
+    async def wait_for_reply(self, b, question):
+        # Register before yielding. Speech arriving during input release counts too.
+        if len(b.transcript) != b._heard_count:
+            return
+        if getattr(b.provider, "monitors", None):
+            await b.provider.monitors.call({"op": "stop_all"})
+            if len(b.transcript) != b._heard_count:
+                return
+        self.reply.clear()
+        self.question = question
+        try:
+            self.tasks.note(question, self.current)
+            await self.publish_tasks()
+            await self.reply.wait()
+        finally:
+            self.question = None
+        await self.publish_tasks()
+
+    def steer(self, text):
+        b = self.planning
+        if not (
+            self.owner
+            and b is not None
+            and getattr(b, "goal_review", False)
+            and self.mode == "drive"
+            and self.current in self.user_tasks
+            and not self.stopping
+            and not b.killswitch.stopped
+        ):
+            return False
+        b.add_utterance(text)
+        if self.question is not None:
+            self.reply.set()
+        if self.trial is not None:
+            self.trial.event("steering", self.clock.now(), text=text)
+        if self.telemetry:
+            self.telemetry.event("steering", task_id=self.current)
+        return True
+
     async def heard(self, text: str) -> None:
         """A transcript the app made on device after this brain could not
         transcribe the recording: the same path as this brain's own (noise
@@ -648,6 +698,7 @@ class Session:
         await self.listen(b"", transcript=text)
 
     async def listen(self, pcm, early=None, transcript: str | None = None):
+        target = self.planning
         try:
             failure = None
             text = transcript
@@ -674,7 +725,11 @@ class Session:
                 await self.stop()
                 return
             if not self.guard_tripped():
-                await self.start(text, user=True)  # spoken by the user
+                if target is not self.planning:
+                    await self.emit("error", code="audio", message="Task changed while listening. Please repeat.")
+                    return
+                if not self.steer(text):
+                    await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
             await self.audio_error(
                 _fit(
@@ -811,7 +866,10 @@ class Session:
                     self.request_pointer = _point(d.get("pointer"))
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
-                    await self.start(d["text"], user=not replay)
+                    if not replay and self.planning is not None and is_stop(d["text"]):
+                        await self.stop()
+                    elif replay or required or not self.steer(d["text"]):
+                        await self.start(d["text"], user=not replay)
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -921,6 +979,8 @@ class Session:
             task_id=t.id,
             title=t.title,
             state="stopped" if t.id in self.stopped else t.status,
+            **({"monitors": self.monitor_count} if self.monitor_count and t.id == self.current else {}),
+            **({"question": self.question} if self.question and t.id == self.current else {}),
             notes=self.tasks.notes(t.id),
             # "user": typed, spoken or re-activated in the app. The app's
             # memory keeps only these, never a task the model added.
@@ -935,7 +995,9 @@ class Session:
         not read the task as done. "completed", "stopped", and None while it
         is active or queued. state, notes and task_id are unchanged."""
         d = self.describe(t)
-        if d["state"] == "stopped":
+        if d.get("question"):
+            d["outcome"] = "needs_input"
+        elif d["state"] == "stopped":
             d["outcome"] = "stopped"
         elif d["state"] == "done":
             d["outcome"] = "needs_input" if t.id in self.asked else "completed"
@@ -955,7 +1017,13 @@ class Session:
                     self._published_tasks.pop(key, None)
                 self._last_note_id = note_id
             for t in self.tasks.list():
-                version = (t.status, t.id in self.stopped, t.id in self.user_tasks)
+                version = (
+                    t.status,
+                    t.id in self.stopped,
+                    t.id in self.user_tasks,
+                    self.question if t.id == self.current else None,
+                    self.monitor_count if t.id == self.current else 0,
+                )
                 routine = t.id == completed and candidate is not None
                 if not routine and self._published_tasks.get(t.id) == version:
                     continue
@@ -1030,6 +1098,9 @@ class Session:
                 draw_visible="draw.visible" in self.capabilities and not self.local,
             ),
         )
+        if planning and self.mode == "drive" and model is None and not scripted(provider or cfg.provider):
+            b.goal_review = True
+            b.cfg.early_done_threshold = None
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_HINT)
         if planning and self.draw_notes:
@@ -1046,6 +1117,7 @@ class Session:
             b.hints.append(hint)
             b.private_hints.append(hint)  # in the prompt, never in the run log
         if planning and not guide and (earlier := self.history):
+            b.goal_context = [q[:500] for q, _, user in earlier if user][-3:]
             hint = history_hint(earlier)
             b.hints.append(hint)
             b.private_hints.append(hint)  # like the memory: in the prompt, never in the run log
@@ -1225,6 +1297,25 @@ class Session:
             await self.publish_tasks()
 
     async def plan(self, b, t, routine=None):
+        recorder = None
+        if getattr(self.cfg, "record_trials", False) and self.mode == "drive" and t.id in self.user_tasks:
+            try:
+                from ..trial_recording import TrialRecorder
+
+                recorder = TrialRecorder(t.id, self.clock.now(), self.cfg.fps)
+                self.trial = b.trial = recorder
+                recorder.event("start", self.clock.now(), mode=self.mode, task=t.id, goal=t.title)
+            except Exception as exc:
+                log(f"trial recording unavailable: {type(exc).__name__}")
+        try:
+            return await self._plan(b, t, routine)
+        finally:
+            if recorder:
+                self.trial = None
+                recorder.event("end", self.clock.now(), notes=self.tasks.notes(t.id, limit=10000))
+                recorder.close()
+
+    async def _plan(self, b, t, routine=None):
         candidate = None
         try:
             await self.publish_tasks()
@@ -1232,6 +1323,17 @@ class Session:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
                 self.planning = b
+                if self.owner and self.mode == "drive" and t.id in self.user_tasks and getattr(b, "goal_review", False):
+                    b.wait_for_reply = self.wait_for_reply
+                    if (
+                        hasattr(b.provider, "monitors")
+                        and not self.local
+                        and not self.private_capture
+                        and resolve_platform(self.platform) == "macos"
+                    ):
+                        from .monitors import Monitors
+
+                        b.provider.monitors = Monitors(self, b)
                 try:
                     if routine is None:
                         result = await b.run(t.title)
@@ -1247,6 +1349,14 @@ class Session:
                             result = await b.run(routine.request)
                 finally:
                     self.planning = None
+                    if manager := getattr(getattr(b, "provider", None), "monitors", None):
+                        b.provider.monitors = None
+                        await manager.close()
+                    if getattr(b, "goal_review", False) and hasattr(b.provider, "end_task_thread"):
+                        await b.provider.end_task_thread()
+                        log(
+                            f"Drive task finished: {b.provider.task_turns} planner turns, {b.provider.task_threads} threads"
+                        )
             if b.cfg.guide:
                 shown = "; ".join(b.confirmed)
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
@@ -1301,6 +1411,14 @@ class Session:
 
     async def task_crashed(self, t, exc: Exception) -> None:
         """An unexpected exception ended the task: name it instead of a bare "Task failed"."""
+        from traceback import extract_tb
+
+        stack = extract_tb(exc.__traceback__)
+        if stack:
+            log(
+                "task crash stack: "
+                + " -> ".join(f"{frame.filename.rsplit('/', 1)[-1]}:{frame.lineno}:{frame.name}" for frame in stack)
+            )
         message = f"Task failed: {error_text(exc)}"[:300]
         if timed_out(type(exc).__name__):  # httpx ReadTimeout, ConnectTimeout... (public #1225)
             message = with_hint(message, slow_local_hint(self.cfg, getattr(self, "platform", None)))

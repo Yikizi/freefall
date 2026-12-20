@@ -189,3 +189,67 @@ def test_a_dialog_that_opens_is_still_asked_about_with_its_frame():
     asked = [c for c in decider.calls if "needs_replan" in c["questions"]]
     assert asked and all(c["images"] == 1 for c in asked)
     assert brain.replans_skipped == 0
+
+
+def test_drive_replan_storm_gives_every_third_turn_a_chance():
+    b, _ = _brain()
+    b.goal_review = True
+    f = _frame(1)
+    results = []
+    for _ in range(45):
+        b._replan_interrupted = False
+        allow = b._defer_replan(f, f)
+        results.append(allow)
+        if not allow:
+            b.interrupt("needs_replan")
+            b.interrupted.clear()
+        b._record_replan_result(int(allow))
+    assert results == [False, False, True] * 15
+
+
+def test_replan_budget_respects_new_window_app_and_real_interrupts():
+    b, _ = _brain()
+    b.goal_review = True
+    f = _frame(1)
+    b._plan_app = "a"
+    for _ in range(2):
+        b.interrupt("needs_replan")
+        b.interrupted.clear()
+        b._record_replan_result(0)
+    assert b._defer_replan(f, f)
+    assert not b._defer_replan(_frame(2, windows=2), f)
+    b._plan_app = "b"
+    assert not b._defer_replan(f, f)
+    b.interrupt("user input")
+    assert b.interrupted.is_set()
+    b._record_replan_result(1)
+    assert not b._defer_replan(f, f)
+
+
+def test_replan_watch_skips_model_for_one_recovery_turn():
+    b, decider = _brain(FakeDecider({"risk": 0, "needs_replan": 1.0}))
+    b.goal_review = True
+    b._empty_replans = 2
+    b.table = None
+    b.elements = None
+    events = []
+    b._log = lambda kind, **kw: events.append(kind)
+
+    async def drive():
+        for i in range(2):
+            t = b.clock.now()
+            b.ring.push(_frame(1 + i * 2, t), seq=1 + i * 2)
+            watcher = asyncio.create_task(b._replan_watch(t))
+            await asyncio.sleep(0.02)
+            b.ring.push(_frame(2 + i * 2, t + 0.01), seq=2 + i * 2)
+            await asyncio.sleep(0.25)
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+            if not i:
+                assert not b.interrupted.is_set() and not _asked(decider)
+                assert "replan_backoff" in events
+                b._record_replan_result(1)
+            else:
+                assert b.interrupted.is_set() and len(_asked(decider)) == 1
+
+    asyncio.run(drive())

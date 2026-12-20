@@ -1,5 +1,6 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import os
@@ -318,6 +319,10 @@ class WireSink(Executor):
             frame_seq=frame.seq,
             mode=s.mode,
         )
+        if guard := getattr(self, "monitor_guard", None):
+            if not guard():
+                return ExecResult(cmd, error="stale_target")
+            item["monitor_app"] = self.monitor_app
         if point := target(cmd, frame):
             item["target"] = point
         if cmd.verb == "copy":
@@ -437,6 +442,7 @@ class SessionBrain(Brain):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.command_lock = asyncio.Lock()
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
@@ -520,7 +526,37 @@ class SessionBrain(Brain):
             el["dialog"] = context
         return el
 
+    async def monitor_action(self, line, frame, valid):
+        cmd = parse_line(line, width=frame.width, height=frame.height)
+        if not isinstance(cmd, Command) or cmd.verb not in ("click", "press"):
+            raise ValueError("invalid input")
+        async with self.command_lock:
+            if not valid() or self.gate.held or self._done_summary is not None:
+                return False
+            now = self.clock.now()
+            timing = ActionTiming(self._planner_turn, 0, line, frame.t, now, now, now, now)
+            self.executor.monitor_guard = valid
+            self.executor.monitor_app = self.frontmost_app()
+            try:
+                await self._serial_dispatch(cmd, timing, frame)
+            finally:
+                self.executor.monitor_guard = None
+            if timing.extra.get("error") or timing.extra.get("verdict") == "deny":
+                raise ValueError("monitor action refused")
+            return not timing.extra.get("skipped")
+
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
+        # Waiting for the scene must not monopolize the input channel.
+        if cmd.verb == "wait" and getattr(getattr(self.executor, "s", None), "monitor_count", 0):
+            if assessment:
+                assessment.cancel()
+            self._turn_verbs.add("wait")
+            await asyncio.sleep(cmd.args["ms"] / 1000)
+            return
+        async with self.command_lock:
+            await self._serial_dispatch(cmd, timing, frame, assessment, plan)
+
+    async def _serial_dispatch(self, cmd, timing, frame, assessment=None, plan=None):
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).

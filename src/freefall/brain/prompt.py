@@ -55,7 +55,8 @@ drag X1 Y1 X2 Y2
 scroll X Y DX DY          (DY > 0 scrolls down by about DY pixels)
 type "text"               (types into the focused field; \\n for newline)
 press KEY[+KEY]           (e.g. press {modifier}+l, press return, press {modifier}+shift+t)
-hold KEY | release KEY    (modifiers only, release what you hold)
+hold KEY | release KEY    (keys include arrows, letters and modifiers; release what you hold)
+For sustained input use separate lines, e.g. hold up, wait 500, release up. Use press for a tap.
 hold mouse [left|right|middle] | release mouse   (press or release a button at the pointer; move while held drags)
 wait MS                   (max 10000)
 inspect X Y W H           (zoom into a region; you get it next turn)

@@ -433,7 +433,10 @@ final class AppState: ObservableObject {
     var quietSessions = false
     var pendingText: [PendingText] = []
     var forcedMode: InputMode?
-    var session: ClientSession?
+    private let questionPanel = QuestionPanel()
+    var session: ClientSession? {
+        didSet { if oldValue !== session { questionPanel.clear() } }
+    }
     let mic: any MicrophoneStreaming
     var audioSeq: UInt32 = 0
     /// Monotonic clock for the microphone arrival watchdog; replaced in tests.
@@ -942,6 +945,7 @@ final class AppState: ObservableObject {
         } else {
             cfg.brainURL = url
         }
+        cfg.talkChord = companion.talk
         cfg.mode = effectiveMode
         cfg.driveConsent = driveConsent
         cfg.captureMode = captureMode
@@ -1025,6 +1029,7 @@ final class AppState: ObservableObject {
             // a session refused before it opened (Drive without Input
             // Monitoring) would only fail again.
             let lost = self.status == .connected || self.reconnectAttempt > 0
+            self.questionPanel.clear()
             self.status = .unreachable(why)
             self.failPending(why)
             if self.live { self.endLive(notify: false) }
@@ -1043,7 +1048,11 @@ final class AppState: ObservableObject {
         // The companion shows the brain's resting Listening only while the
         // mic is open; the stall stop (`checkMicrophoneAudio`) closes it too.
         s.microphoneOpen = { [weak self] in self.map { $0.listening || $0.live } ?? false }
-        s.events.task = { [weak self] t in self?.taskUpdated(t) }
+        s.events.task = { [weak self, weak s] t in
+            guard let self, let s, self.session === s else { return }
+            self.questionPanel.update(t, shortcut: self.companion.talk.display)
+            self.taskUpdated(t)
+        }
         s.events.commandDone = { [weak self] c, out in
             if c.line.hasPrefix("type ") { self?.insertFinished(ok: out.ok, dryRun: c.mode == InputMode.dryRun.rawValue) }
             self?.commandDone(c, out)
@@ -1207,6 +1216,7 @@ final class AppState: ObservableObject {
     }
 
     func stop() {
+        questionPanel.clear()
         pendingText.removeAll()  // a request still waiting for the brain is dropped too
         session?.userStop()
         cancelFirstLook("Stopped before it finished.")

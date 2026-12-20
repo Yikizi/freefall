@@ -548,6 +548,7 @@ public struct WireCommand: Codable, Equatable, Sendable {
     /// The line took the brain's fast safety path: act through AX only, and
     /// refuse with `ax_focus_failed` rather than click or type at the
     /// element's centre when AX focus fails.
+    public var monitor_app: String? = nil
     public var ax_only: Bool?
     public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
                 axOnly: Bool? = nil) {
@@ -637,6 +638,8 @@ public struct NamedRoutine: Codable, Equatable, Sendable {
 }
 
 public struct TaskUpdated: Codable, Equatable, Sendable {
+    public var monitors: Int? = nil
+    public var question: String? = nil
     public var routine: RoutinePlan? = nil
     public var task_id: String
     public var state: String
@@ -673,6 +676,8 @@ public struct TaskUpdated: Codable, Equatable, Sendable {
             notes = nil
         }
         origin = try? c.decode(String.self, forKey: .origin)
+        monitors = try? c.decode(Int.self, forKey: .monitors)
+        question = try? c.decode(String.self, forKey: .question)
         routine = try? c.decode(RoutinePlan.self, forKey: .routine)
     }
 }

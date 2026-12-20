@@ -475,8 +475,10 @@ async def fake_codex(t: MemoryTransport, on_turn):
         elif m == "turn/start":
             await t.from_codex.put({"id": rid, "result": {"turn": {"id": "U", "status": "inProgress", "items": []}}})
             await on_turn(t)
-        elif m == "turn/interrupt":
+        elif m in ("turn/interrupt", "thread/unsubscribe"):
             await t.from_codex.put({"id": rid, "result": {}})
+            if m == "turn/interrupt":
+                await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "interrupted"}))
 
 
 def run_memory(on_turn, consume):
@@ -885,3 +887,62 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
         f"\nDONE CHECK: {len(cmds)} dry-run command(s) {[c['line'] for c in cmds]}, "
         f"{len(safety)} safety check(s) allow, final state {final['state']}"
     )
+
+
+def test_task_thread_reuses_planning_only_and_resets():
+    async def turn(t):
+        await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "completed"}))
+
+    async def consume(p):
+        for planner in (True, True, False, True):
+            stream = p.plan_stream if planner else p.stream
+            assert [c async for c in stream(MSGS)] == []
+        await p.end_task_thread()
+        assert [c async for c in p.plan_stream(MSGS)] == []
+        await p.end_task_thread()
+
+    _, t = run_memory(turn, consume)
+    methods = [m.get("method") for m in t.sent]
+    assert methods.count("thread/start") == 3
+    assert methods.count("turn/start") == 5
+    assert methods.count("thread/unsubscribe") >= 2
+
+
+def test_44_interrupted_plans_keep_one_task_thread():
+    async def turn(t):
+        await t.from_codex.put(
+            {"id": 7, **note("item/tool/call", callId="c", tool="freefall_commands", arguments={"lines": ["wait 10"]})}
+        )
+        if sum(m.get("method") == "turn/start" for m in t.sent) == 45:
+            await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "completed"}))
+
+    async def consume(p):
+        events = []
+        p.task_event = lambda name, **fields: events.append(fields["reason"])
+        for _ in range(44):
+            gen = p.plan_stream(MSGS)
+            assert await anext(gen) == "wait 10\n"
+            await gen.aclose()
+        assert [c async for c in p.plan_stream(MSGS)] == ["wait 10\n"]
+        await p.end_task_thread()
+        assert events == ["started"] + ["stream_interrupted_kept"] * 44 + ["task_end"]
+
+    _, t = run_memory(turn, consume)
+    methods = [m.get("method") for m in t.sent]
+    assert methods.count("thread/start") == 1
+    assert methods.count("turn/start") == 45
+    assert methods.count("turn/interrupt") == 44
+    assert methods.count("thread/unsubscribe") == 1
+
+
+def test_server_interruption_keeps_planner_thread():
+    async def turn(t):
+        await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "interrupted"}))
+
+    async def consume(p):
+        for _ in range(2):
+            assert [c async for c in p.plan_stream(MSGS)] == []
+        await p.end_task_thread()
+
+    _, t = run_memory(turn, consume)
+    assert sum(m.get("method") == "thread/start" for m in t.sent) == 1

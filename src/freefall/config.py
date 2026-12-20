@@ -287,6 +287,7 @@ class Config:
 
     # storage
     runs_dir: str = "runs"
+    record_trials: bool = False  # opt-in: private, task-scoped video and action archive
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
     data_dir: str = str(Path.home() / ".freefall")
     # Per-app notes (data_dir/app-notes.json, `freefall notes`): sent to the

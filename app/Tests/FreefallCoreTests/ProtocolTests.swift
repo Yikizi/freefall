@@ -77,3 +77,11 @@ import Testing
         #expect(throws: MediaFrame.DecodeError.unknownKind(9)) { try MediaFrame.decode(Data(repeating: 9, count: 13)) }
     }
 }
+
+@Test func driveQuestionIsOptionalAndClearsOnReply() throws {
+    let decoder = JSONDecoder()
+    let ask = try decoder.decode(TaskUpdated.self, from: Data(#"{"task_id":7,"state":"active","question":"ASK: Which one?"}"#.utf8))
+    #expect(ask.question == "ASK: Which one?")
+    let resume = try decoder.decode(TaskUpdated.self, from: Data(#"{"task_id":7,"state":"active"}"#.utf8))
+    #expect(resume.question == nil)
+}
