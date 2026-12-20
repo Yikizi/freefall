@@ -270,6 +270,25 @@ class WireSink(Executor):
         self.stopping = lambda: False
         self.releasing = lambda: False
 
+    def sync_reported_held(self):
+        """Decode the remote client's wire names into the executor's typed state.
+        The gate still reads the original report separately for safety decisions."""
+        names = self.s.state.get("held") or []
+        if not isinstance(names, list):
+            return
+        keys = []
+        button = None
+        for name in names:
+            if not isinstance(name, str):
+                continue
+            name = name.strip().lower()
+            if name in {"mouse_left", "mouse_right", "mouse_middle"}:
+                button = name.removeprefix("mouse_")
+            elif (key := normalize_key(name)) is not None and key not in keys:
+                keys.append(key)
+        self.held.keys = keys
+        self.held.button = button
+
     async def execute(self, cmd, frame):
         s = self.s
         if self.scripted and not s.scripted_ok(s.mode):
@@ -520,7 +539,7 @@ class SessionBrain(Brain):
         if self.refuses_long_type(cmd, timing, assessment):
             return  # too long for Windows Drive: no command id, the model splits it next turn
         if not s.local:
-            self.executor.held.keys = list(s.state.get("held", []))
+            self.executor.sync_reported_held()
         s.serial += 1
         s.cmd_id = f"c_{s.serial:012d}"
         # Where the line will act, so the overlay can fly there while the gate
