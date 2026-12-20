@@ -202,6 +202,28 @@ public enum PointerTolerance: String, CaseIterable, Codable, Sendable {
 
 /// Stale-target check (PROTOCOL.md "Ordering and freshness"): drop a command
 /// whose frame is older than `staleMs` when the screen changed since.
+public enum StaleTargetPolicy {
+    public static let defaultMs: Double = 1500
+    public static let maxMs: Double = 10000
+
+    /// Continuous owner Drive actions can change their own target pixels.
+    /// External brains and other modes retain the coordinate freshness guard.
+    public static func requiresCheck(owner: Bool, mode: InputMode) -> Bool {
+        !(owner && mode == .drive)
+    }
+
+    public static func validated(_ value: Double?) -> Double {
+        guard let value, value.isFinite, (defaultMs...maxMs).contains(value) else { return defaultMs }
+        return value
+    }
+
+    /// Keep both guards strict if the brain is external or doesn't acknowledge the setting.
+    public static func negotiated(requested: Double, accepted: Double?, owner: Bool) -> Double {
+        guard owner else { return defaultMs }
+        return min(validated(requested), validated(accepted))
+    }
+}
+
 public struct FrameHistory: Sendable {
     public struct Entry: Equatable, Sendable {
         public var seq: UInt32

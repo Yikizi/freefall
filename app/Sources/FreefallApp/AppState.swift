@@ -83,6 +83,20 @@ enum TaskBook {
         }
     }
 
+    /// Reconcile unfinished records that cannot belong to this session.
+    static func reconcile(_ tasks: [TaskRecord], session: String?, now: Date = Date()) -> [TaskRecord] {
+        let prefix = session.map { run(session: $0, task: "") }
+        return tasks.map { task in
+            guard task.state == "active" || task.state == "queued" else { return task }
+            if let prefix, task.run?.hasPrefix(prefix) == true { return task }
+            var stopped = task
+            stopped.state = "stopped"
+            stopped.ended = max(task.started, min(now, task.ended ?? now))
+            stopped.notes.append("Interrupted: the original session ended. End time is approximate.")
+            return stopped
+        }
+    }
+
     /// The active task of this session (never a stale record from history).
     static func activeIndex(session: String?, in tasks: [TaskRecord]) -> Int? {
         let prefix = run(session: session, task: "")
@@ -254,6 +268,11 @@ final class AppState: ObservableObject {
             defaults.set(pointerTolerance.rawValue, forKey: "pointerTolerance")
             if pointerTolerance != oldValue, session != nil { connect() }  // the input tap reads it at session start
         }
+    }
+
+    /// Applies on the next connection; changing it never interrupts a running task.
+    @Published var staleTargetSeconds: Double {
+        didSet { defaults.set(staleTargetSeconds, forKey: "staleTargetSeconds") }
     }
 
     // Spoken replies (Settings > Voice). Applied to the next session.
@@ -518,6 +537,8 @@ final class AppState: ObservableObject {
         voiceName = d.string(forKey: "voiceName") ?? ""
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
+        staleTargetSeconds = StaleTargetPolicy.validated(
+            (d.object(forKey: "staleTargetSeconds") as? Double).map { $0 * 1000 }) / 1000
         tasks = HistoryStore.load()
         // Before the set existed a plain flag was stored. An old `true`
         // counts as accepted for the current recipients (Live off): turning
@@ -728,7 +749,24 @@ final class AppState: ObservableObject {
         return "\(p.name) needs a key. Paste it in Settings > Models."
     }
 
-    var current: TaskRecord? { tasks.first { $0.state == "active" } }
+    var current: TaskRecord? {
+        guard status == .connected, let brainSession,
+              let i = TaskBook.activeIndex(session: brainSession, in: tasks) else { return nil }
+        return tasks[i]
+    }
+    var canArchiveHistory: Bool { tasks.contains { $0.state != "active" && $0.state != "queued" } }
+
+    func archiveHistory() {
+        let finished = tasks.filter { $0.state != "active" && $0.state != "queued" }
+        guard !finished.isEmpty else { return }
+        let remaining = tasks.filter { $0.state == "active" || $0.state == "queued" }
+        do {
+            try HistoryStore.archive(finished, retaining: remaining)
+            tasks = remaining
+        } catch {
+            showProblem("Could not archive history: \(error.localizedDescription)")
+        }
+    }
     var recent: [TaskRecord] { Array(tasks.filter { $0.state != "active" }.prefix(3)) }
 
     // MARK: - Session
@@ -911,6 +949,7 @@ final class AppState: ObservableObject {
         } else {
             cfg.brainURL = url
         }
+        cfg.talkChord = companion.talk
         cfg.mode = effectiveMode
         cfg.driveConsent = driveConsent
         cfg.captureMode = captureMode
@@ -919,6 +958,7 @@ final class AppState: ObservableObject {
         cfg.confirmCountdown = Double(countdown)
         cfg.captureEnabled = disclosureAccepted
         cfg.pointerTolerance = pointerTolerance
+        cfg.staleMs = StaleTargetPolicy.validated(staleTargetSeconds * 1000)
         cfg.capture.includeOwnWindows = letModelSeeFreefall
         overlay.setVisibleToCapture(letModelSeeFreefall)
         cfg.drawingsVisible = drawingsVisible
@@ -947,6 +987,8 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.status = .connected
             self.brainSession = created.session
+            self.tasks = TaskBook.reconcile(self.tasks, session: created.session)
+            HistoryStore.save(self.tasks, session: created.session)
             self.brainReportsVoiceLocal = created.voice_local
             self.brainReportsDecider = created.decider
             // An older brain reports its planner and checker but not `stt`:
@@ -1559,8 +1601,21 @@ enum HistoryStore {
     }
     static func load() -> [TaskRecord] {
         guard enabled, let d = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([TaskRecord].self, from: d)) ?? []
+        let records = (try? JSONDecoder().decode([TaskRecord].self, from: d)) ?? []
+        let lastSaved = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date()
+        return TaskBook.reconcile(records, session: nil, now: lastSaved)
     }
+    static func archive(_ finished: [TaskRecord], retaining remaining: [TaskRecord]) throws {
+        guard enabled else { return }
+        let directory = url.deletingLastPathComponent().appendingPathComponent("history-archive", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let target = directory.appendingPathComponent(UUID().uuidString + ".json")
+        try JSONEncoder().encode(finished).write(to: target, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+        try JSONEncoder().encode(remaining).write(to: url, options: .atomic)
+    }
+
     static func save(_ t: [TaskRecord], session: String?) {
         guard enabled else { return }
         if let d = try? JSONEncoder().encode(TaskBook.retainingHistory(t, session: session)) { try? d.write(to: url, options: .atomic) }

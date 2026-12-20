@@ -61,11 +61,61 @@ public final class UserInputTap {
         didSet { arbiter.apply(tolerance) }
     }
 
+    public var talkChord: Shortcut?
+    private var talkPrefix: DispatchWorkItem?
+    private var talking = false
+    private var releasingTalk = false
+    func talkBegan() {
+        talkPrefix?.cancel()
+        talkPrefix = nil
+        talking = true
+        releasingTalk = false
+    }
+    func talkEnded() {
+        talking = false
+        releasingTalk = !Shortcut.modifiers(fromFlags: arbiter.lastFlags).isEmpty
+    }
+    // Carbon may consume the chord before this tap sees its keyDown.
+    // Briefly defer only modifier prefixes. Every other key and Esc go through.
+    private func talkEvent(_ input: ObservedInput) -> Bool {
+        guard let chord = talkChord, !input.isOurs else { return false }
+        let mods = Shortcut.modifiers(fromFlags: input.flags ?? arbiter.lastFlags)
+        if input.kind == .flagsChanged, mods.isSubset(of: chord.modifiers) {
+            if talking || releasingTalk {
+                if mods.isEmpty { releasingTalk = false }
+                return true
+            }
+            if !mods.isEmpty && agentBusy() {
+                if talkPrefix == nil {
+                    let pending = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.talkPrefix = nil
+                        if self.agentBusy() && !self.talking { self.onDecision?(.interrupt, input) }
+                    }
+                    talkPrefix = pending
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: pending)
+                }
+                return true
+            }
+        }
+        if input.kind == .keyDown, input.keyCode != 53, input.keyCode == chord.keyCode,
+           mods == chord.modifiers, talking || talkPrefix != nil {
+            return true
+        }
+        return false
+    }
+
     /// Feed one event through the arbiter (also used by tests).
     @discardableResult
     public func handle(_ input: ObservedInput) -> InputArbiter.Decision {
         if input.kind == .keyDown, input.keyCode == 53, !input.isOurs { onEscape?() }
-        let d = arbiter.observe(input, agentBusy: agentBusy())
+        let speech = talkEvent(input)
+        let d = arbiter.observe(input, agentBusy: !speech && agentBusy())
+        if d != .ignore {
+            talkPrefix?.cancel()
+            talkPrefix = nil
+            releasingTalk = false
+        }
         if d != .ignore { onDecision?(d, input) }
         return d
     }
@@ -101,6 +151,8 @@ public final class UserInputTap {
     }
 
     public func stop() {
+        talkPrefix?.cancel()
+        talkPrefix = nil
         if let t = tap { CGEvent.tapEnable(tap: t, enable: false) }
         if let s = source { CFRunLoopRemoveSource(CFRunLoopGetMain(), s, .commonModes) }
         tap = nil

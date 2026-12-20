@@ -490,6 +490,7 @@ public struct SessionCreated: Codable, Equatable, Sendable {
     /// The brain's half of the owner proof (BrainLaunch.ownerProof), only
     /// to the app that started it. Absent from any other brain.
     public var owner_proof: String? = nil
+    public var stale_target_ms: Double? = nil
 }
 
 public enum AgentLabel: String, Codable, CaseIterable, Sendable {

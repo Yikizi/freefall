@@ -93,7 +93,7 @@ public final class SecureFieldMask: @unchecked Sendable {
     private var pageChecking = Set<Int>()
     private var trust: (at: Double, ok: Bool)?
 
-    public func verdict(_ scope: Scope) -> Verdict {
+    public func verdict(_ scope: Scope, requireWebCheck: Bool = true) -> Verdict {
         guard isTrusted() else { return .hold(.noAccess) }
         var out: [CGRect]
         var webPage: Int?
@@ -101,11 +101,13 @@ public final class SecureFieldMask: @unchecked Sendable {
         case .none: out = []
         case .webArea(let page):
             out = []
-            webPage = page
+            if requireWebCheck { webPage = page }
         case .secure(let f): out = [f]
         case .noBounds: return .hold(.noBounds)
         case .unknown: return .hold(.focusedUnknown)
-        case .hiddenPage: return .hold(.webPageHidden)
+        case .hiddenPage:
+            if requireWebCheck { return .hold(.webPageHidden) }
+            out = []
         case .noAccess: return .hold(.noAccess)
         }
         let pid: pid_t?
@@ -113,8 +115,7 @@ public final class SecureFieldMask: @unchecked Sendable {
         case .screen(let front): pid = front
         case .app(let p): pid = p
         }
-        // A page that would not say where its focus is: only once a check of
-        // that page alone found no password field in it.
+        // Local Drive can skip page validation while retaining known field masks.
         let pageHold = webPage.flatMap { self.pageHold($0) }
         guard let pid else { return pageHold.map { .hold($0) } ?? .mask(out) }
         lock.lock()

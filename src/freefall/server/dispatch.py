@@ -81,13 +81,30 @@ def crop_png(frame, a):
 READS_ITS_FRAME = frozenset({"inspect"})
 
 
-def stale(cmd, frame, latest, now):
+DEFAULT_STALE_TARGET_MS = 1500
+MAX_STALE_TARGET_MS = 10000
+
+
+def stale_target_timeout_ms(value, *, owner: bool) -> float:
+    """Only the verified owner can relax this guard; invalid requests stay strict."""
+    if owner and type(value) in (int, float) and DEFAULT_STALE_TARGET_MS <= value <= MAX_STALE_TARGET_MS:
+        return float(value)
+    return DEFAULT_STALE_TARGET_MS
+
+
+def stale_target_required(*, owner: bool, mode: str) -> bool:
+    # On the verified owner's Drive session, continuous actions may change
+    # their own target pixels. User input arbitration and the risk gate remain.
+    return not (owner and mode == "drive")
+
+
+def stale(cmd, frame, latest, now, stale_ms=DEFAULT_STALE_TARGET_MS):
     if cmd.verb in ELEMENT_REF_VERBS:
         return False  # the client re-reads the element itself before acting
     if cmd.verb in READS_ITS_FRAME:
         return False  # posts no input; its zoom comes from the turn's own frame (public #938)
     point = target(cmd, frame)
-    if not point or latest is frame or now - frame.t <= 1.5:
+    if not point or latest is frame or (now - frame.t) * 1000 <= stale_ms:
         return False
     if (frame.width, frame.height, frame.meta.get("display")) != (
         latest.width,
@@ -270,6 +287,25 @@ class WireSink(Executor):
         self.stopping = lambda: False
         self.releasing = lambda: False
 
+    def sync_reported_held(self):
+        """Decode the remote client's wire names into the executor's typed state.
+        The gate still reads the original report separately for safety decisions."""
+        names = self.s.state.get("held") or []
+        if not isinstance(names, list):
+            return
+        keys = []
+        button = None
+        for name in names:
+            if not isinstance(name, str):
+                continue
+            name = name.strip().lower()
+            if name in {"mouse_left", "mouse_right", "mouse_middle"}:
+                button = name.removeprefix("mouse_")
+            elif (key := normalize_key(name)) is not None and key not in keys:
+                keys.append(key)
+        self.held.keys = keys
+        self.held.button = button
+
     async def execute(self, cmd, frame):
         s = self.s
         if self.scripted and not s.scripted_ok(s.mode):
@@ -288,7 +324,9 @@ class WireSink(Executor):
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
         s.validate_mode(s.mode)
-        if stale(cmd, frame, s.ring.newest(), s.clock.now()):
+        if stale_target_required(owner=getattr(s, "owner", False), mode=s.mode) and stale(
+            cmd, frame, s.ring.newest(), s.clock.now(), getattr(s, "stale_target_ms", DEFAULT_STALE_TARGET_MS)
+        ):
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
@@ -515,7 +553,7 @@ class SessionBrain(Brain):
         if self.refuses_long_type(cmd, timing, assessment):
             return  # too long for Windows Drive: no command id, the model splits it next turn
         if not s.local:
-            self.executor.held.keys = list(s.state.get("held", []))
+            self.executor.sync_reported_held()
         s.serial += 1
         s.cmd_id = f"c_{s.serial:012d}"
         # Where the line will act, so the overlay can fly there while the gate

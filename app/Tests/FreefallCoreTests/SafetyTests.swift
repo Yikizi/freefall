@@ -131,6 +131,28 @@ import Testing
         #expect(d == [.ignore, .killAll])
     }
 
+    @Test func staleTargetCheckOnlySkippedForOwnerDrive() {
+        #expect(!StaleTargetPolicy.requiresCheck(owner: true, mode: .drive))
+        #expect(StaleTargetPolicy.requiresCheck(owner: false, mode: .drive))
+        for mode in [InputMode.background, .dryRun, .guide] {
+            #expect(StaleTargetPolicy.requiresCheck(owner: true, mode: mode))
+            #expect(StaleTargetPolicy.requiresCheck(owner: false, mode: mode))
+        }
+    }
+
+    @Test func staleTargetTimeoutNegotiation() {
+        #expect(StaleTargetPolicy.negotiated(requested: 5000, accepted: 5000, owner: true) == 5000)
+        #expect(StaleTargetPolicy.negotiated(requested: 5000, accepted: nil, owner: true) == 1500)
+        #expect(StaleTargetPolicy.negotiated(requested: 5000, accepted: 5000, owner: false) == 1500)
+        #expect(StaleTargetPolicy.validated(.infinity) == 1500)
+        #expect(StaleTargetPolicy.validated(10001) == 1500)
+        var h = FrameHistory(staleMs: 5000)
+        h.record(seq: 1, ts: 0, changedRect: nil)
+        h.record(seq: 2, ts: 1, changedRect: [0, 0, 100, 100])
+        #expect(!h.isStale(seq: 1, now: 4, point: (50, 50)))
+        #expect(h.isStale(seq: 1, now: 6, point: (50, 50)))
+    }
+
     @Test func staleTargets() {
         var h = FrameHistory(staleMs: 1500)
         h.record(seq: 1, ts: 0.0, changedRect: nil)

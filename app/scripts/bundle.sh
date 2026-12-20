@@ -16,7 +16,7 @@
 #                                      exactly one, else a self-signed one that
 #                                      local-identity.sh creates in its own keychain.
 #                                      FREEFALL_LOCAL_SIGN=1 is the older name.
-#   FREEFALL_SIGNING=adhoc (the default here, and `make app-adhoc`)
+#   FREEFALL_SIGNING=adhoc (explicit opt-in via `make app-adhoc`)
 #                                      ad-hoc signature: every rebuild drops the
 #                                      permissions. The DMG build (scripts/build_dmg.sh)
 #                                      never uses a local identity.
@@ -58,7 +58,7 @@ sign_choice() {
   fi
 }
 
-SIGNING="${FREEFALL_SIGNING:-adhoc}"
+SIGNING="${FREEFALL_SIGNING:-stable}"
 [ "${FREEFALL_LOCAL_SIGN:-0}" = 1 ] && SIGNING=stable
 case "$SIGNING" in
   adhoc|stable) ;;

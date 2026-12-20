@@ -450,6 +450,7 @@ class Brain:
         self.tasks = tasks or TaskStore()
         self.note_task_id: int | None = None  # the CLI shares its database with other processes
         self.killswitch = killswitch or executor.killswitch
+        self.goal_review = False
         self.cfg = config or BrainConfig()
         self.print = printer or Printer(clock)
         self.cursor = cursor
@@ -458,6 +459,7 @@ class Brain:
         self.confirmed: list[str] = []
         self.feedback: list[str] = []
         self.transcript: list[str] = []
+        self._heard_count = 0
         self.hints: list[str] = []
         # Hints that go to the model but stay out of run logs (the user's memory).
         self.private_hints: list[str] = []
@@ -510,11 +512,18 @@ class Brain:
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
         # right after an action: a video, a ticker, an animated ad.
+        self._empty_replans = 0
+        self._replan_interrupted = False
+        self._replan_app = None
         self._changing_areas: list[list[int]] = []
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
+        trial = getattr(self, "trial", None)
+        if trial and type_ in ("replan_backoff", "planner_thread", "replan_decision", "turn", "turn_done", "goal_review", "run_done", "turn_retry", "interrupt"):
+            trial.event(type_, self.clock.now(), **{k: v for k, v in fields.items()
+                if k in ("reason", "thread_number", "planner_turn", "probability", "turn", "frame_seq", "frame_t", "request_t", "commands", "ttft_ms", "verdict", "status", "turns")})
         if self.telemetry:
             self.telemetry.event(type_, **fields)
 
@@ -555,8 +564,9 @@ class Brain:
                 self._target_pending = False
                 self._refocus_target = None
                 self._log("refocus", line="", result="pending_cleared", reason=reason)
+        self._replan_interrupted = reason == "needs_replan"
         self.interrupted.set()
-        self._log("interrupt", reason=reason)
+        self._log("interrupt", reason=reason, turn=getattr(self, "_planner_turn", None))
 
     def add_utterance(self, text: str) -> None:
         """Final transcript. If the task started from a partial, upgrade it."""
@@ -1489,6 +1499,9 @@ class Brain:
         self._report(cmd, res.events, verdict, timing)
         if cmd.verb == "note" and res.error is None:
             self.tasks.note_for(note_task_id, cmd.args["text"])
+            trial = getattr(self, "trial", None)
+            if trial:
+                trial.event("note", self.clock.now(), text=cmd.args["text"])
         if cmd.verb == "open" and res.error is None:
             # A URL names a resource, not the browser or mail app that handles it.
             if SCHEME.match(cmd.args["text"].strip()):
@@ -1597,6 +1610,15 @@ class Brain:
 
     def _finish_timing(self, timing: ActionTiming) -> None:
         self.timings.append(timing)
+        trial = getattr(self, "trial", None)
+        if trial:
+            raw = timing.command
+            verb = raw.split(" ", 1)[0]
+            line = verb + " [private text omitted]" if verb in ("type", "paste", "say", "answer", "note") else raw
+            trial.event("action", self.clock.now(), turn=timing.turn, index=timing.index,
+                        command=line, dispatched_t=timing.dispatched_t, frame_t=timing.frame_t,
+                        app_response_t=timing.app_response_t, outcome=timing.extra.get("verdict"),
+                        failed=bool(timing.extra.get("error")))
 
     def _task_cmd(self, cmd: Command) -> None:
         op = cmd.args["op"]
@@ -1759,18 +1781,24 @@ class Brain:
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
         )
+        self._heard_count = len(self.transcript)
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
-            **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
+            **{**parts, "transcript": [], "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
         )
         self.feedback = []
         images = list(frames) + self.extra_images
         self.extra_images = []
+        self._replan_interrupted = False
+        self._planner_turn = turn
+        persistent = self.goal_review and hasattr(self.provider, "plan_stream")
+        if persistent:
+            self.provider.task_event = self._log
         prompt = system_prompt(
             self.space,
             pointer=self.pointer is not None and not self.cfg.guide,
-            elements=bool(table),
+            elements=bool(table) or persistent,
             guide=self.cfg.guide,
             platform=self.cfg.platform,
             language=self.cfg.language,
@@ -1778,6 +1806,11 @@ class Brain:
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
         )
+        if self.goal_review:
+            from .goal import PROMPT
+            prompt += PROMPT
+            if persistent:
+                prompt += "\nUse element IDs only from this turn’s Elements list. Without a current list, use screen coordinates.\n"
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
@@ -1822,7 +1855,10 @@ class Brain:
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
-        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+        send = self.provider.stream
+        if self.goal_review:
+            send = getattr(self.provider, "plan_stream", send)
+        stream = send(messages, images=images, max_tokens=self.cfg.max_tokens)
         line_start: float | None = None
         stopped = False
         text_parts: list[str] = []
@@ -1981,7 +2017,8 @@ class Brain:
                 f"The {len(skipped)} line(s) after the rejected line did not run: {shown}. "
                 "Look at the new screenshot and plan from there."
             )
-        if n_cmds == 0 and not cut and not skipped:
+        self._record_replan_result(n_cmds)
+        if n_cmds == 0 and not cut and not skipped and not self._replan_interrupted:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
@@ -2032,10 +2069,26 @@ class Brain:
             )
         return False
 
+    def _record_replan_result(self, commands: int) -> None:
+        if self.goal_review and not commands and self._replan_interrupted:
+            self._empty_replans = 1 + (self._empty_replans if self._replan_app == self._plan_app else 0)
+            self._replan_app = self._plan_app
+        else:
+            self._empty_replans = 0
+
+    def _defer_replan(self, frame: Frame, base: Frame | None) -> bool:
+        # After two empty turns give one fresh plan a chance in the same scene.
+        # This only affects speculative replans, never Stop or the command gate.
+        return (self.goal_review and self._empty_replans >= 2 and base is not None
+                and self._plan_app == self._replan_app
+                and (frame.width, frame.height) == (base.width, base.height)
+                and all(frame.meta.get(k) == base.meta.get(k) for k in ("windows", "display")))
+
     async def _replan_watch(self, request_t: float) -> None:
         """Mid-stream stale-plan detection: an unexpected screen change (not
         right after our own action) triggers a `needs_replan` question."""
         checked_seq = 0
+        deferred = False
         base = self.ring.newest()  # what the planner was shown
         while True:
             await asyncio.sleep(0.1)
@@ -2047,6 +2100,12 @@ class Brain:
             checked_seq = f.seq
             if self._small_change(f, base):
                 continue  # a caret, a counter, the pointer: not a stale plan
+            if self._defer_replan(f, base) and await self.front_bundle() == self._plan_app:
+                if not deferred:
+                    self._log("replan_backoff", turn=getattr(self, "_planner_turn", None),
+                              reason="consecutive_empty_replans", frame_seq=f.seq)
+                    deferred = True
+                continue
             if self._already_changing(f) and await self._same_elements(f, base):
                 # The area that changed was already changing (a video, a
                 # ticker) and accessibility sees nothing new: the plan still
@@ -2061,6 +2120,8 @@ class Brain:
             answers = await self._decide(
                 [dq.needs_replan()], text=f"Task: {self.task}\nPlan so far: {plan}", images=[f]
             )
+            self._log("replan_decision", turn=getattr(self, "_planner_turn", None),
+                      frame_seq=f.seq, probability=answers[0].probability if answers else None)
             if answers and (answers[0].probability or 0) >= 0.6:
                 self.print(f"needs_replan p={answers[0].probability:.2f}: stopping this turn")
                 self.feedback.append("The screen changed unexpectedly; re-plan from the new screenshot.")
@@ -2454,6 +2515,42 @@ class Brain:
                 result.status = "done"
                 result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
                 break
+            if self.goal_review and self._done_summary is None and self._asked():
+                if self.said and self.said[-1].strip().upper().startswith("ASK:") and self._heard_count == len(self.transcript):
+                    result.status, result.summary = "asked", self.said[-1]
+                    break
+                self.feedback.append("Comment delivered. Continue the task with a concrete next action.")
+                continue
+            if self.goal_review and self._done_summary is not None:
+                if self._heard_count != len(self.transcript):
+                    self._done_summary = None
+                    self.feedback.append("Consider the new user remark before finishing. Check effects before repeating anything.")
+                    continue
+                from .goal import review
+                claim = self._done_summary or (self.said[-1] if self.said else "")
+                verdict = await review(self, claim)
+                self._log("goal_review", turn=turn, verdict=verdict)
+                if self.killswitch.stopped:
+                    result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    break
+                if self._heard_count != len(self.transcript):
+                    self._done_summary = None
+                    continue
+                if verdict == "ASK":
+                    result.status, result.summary = "asked", claim
+                    break
+                if verdict == "UNCERTAIN":
+                    result.status, result.summary = "unverified", claim
+                    result.error = "Goal not safely verified. Check the current state before retrying."
+                    break
+                if verdict == "RETRY":
+                    self._done_summary = None
+                    self.feedback.append("The original goal remains unfinished. Act on the latest screen. "
+                                         "Try another safe approach yourself. No tutorial or progress-only reply.")
+                    if self._after_repeat(changes0, result):
+                        break
+                    continue
+                self._done_summary = claim or "Verified complete"
             if self._done_summary is None and self._asked():
                 # The model needs the user (the prompt says: use say). Another
                 # turn would only ask again on the same screen; the user
@@ -2514,6 +2611,9 @@ class Brain:
                         f"(the latest screenshot does not show the claimed effect; {why})"
                     )
                     break
+                if self.goal_review and self._heard_count != len(self.transcript):
+                    self._done_summary = None
+                    continue
                 result.status, result.summary = "done", summary
                 break
             # Let the screen react before the next observation.

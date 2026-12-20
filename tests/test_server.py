@@ -278,6 +278,8 @@ def test_region_freshness():
     s.media(frame(19, "red"))
     assert not stale(cmd, old, s.ring.newest(), old.t + 1)
     assert stale(cmd, old, s.ring.newest(), old.t + 2)
+    assert not stale(cmd, old, s.ring.newest(), old.t + 2, 5000)
+    assert stale(cmd, old, s.ring.newest(), old.t + 6, 5000)
     s.tasks.close()
 
 
@@ -644,3 +646,20 @@ def test_session_create_rejects_malformed_displays(display):
             await session.close()
 
     asyncio.run(run())
+
+
+def test_stale_target_timeout_is_bounded_and_owner_only():
+    from freefall.server.dispatch import stale_target_timeout_ms
+    assert stale_target_timeout_ms(5000, owner=True) == 5000
+    assert stale_target_timeout_ms(5000, owner=False) == 1500
+    for value in (None, True, "5000", float("nan"), float("inf"), 0, 10001):
+        assert stale_target_timeout_ms(value, owner=True) == 1500
+
+
+def test_stale_target_guard_is_disabled_only_for_owner_drive():
+    from freefall.server.dispatch import stale_target_required
+    assert not stale_target_required(owner=True, mode="drive")
+    assert stale_target_required(owner=False, mode="drive")
+    for mode in ("background", "dry-run", "guide"):
+        assert stale_target_required(owner=True, mode=mode)
+        assert stale_target_required(owner=False, mode=mode)

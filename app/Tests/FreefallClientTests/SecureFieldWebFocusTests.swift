@@ -478,6 +478,22 @@ import FreefallCore
 
     func runAll(_ c: Clock) { while !c.queued.isEmpty { c.queued.removeFirst()() } }
 
+    @Test func localDriveWebFocusKeepsKnownMasks() {
+        let (m, c) = mask()
+        let field = CGRect(x: 1, y: 2, width: 30, height: 10)
+        #expect(m.verdict(.app(42), requireWebCheck: false) == .mask([]))
+        runAll(c)
+        #expect(c.checked.isEmpty)
+        #expect(m.verdict(.app(42), requireWebCheck: false) == .mask([field]))
+        m.focused = { _ in .hiddenPage }
+        #expect(m.verdict(.app(42), requireWebCheck: false) == .mask([field]))
+        #expect(m.verdict(.app(42)) == .hold(.webPageHidden))
+        m.focused = { _ in .secure(field) }
+        #expect(m.verdict(.screen(front: nil), requireWebCheck: false) == .mask([field]))
+        m.focused = { _ in .noBounds }
+        #expect(m.verdict(.app(42), requireWebCheck: false) == .hold(.noBounds))
+    }
+
     @Test func aPageFlowsOnlyOnceACheckOfThatPageFoundItClean() {
         let (m, c) = mask()
         #expect(m.verdict(.app(42)) == .hold(.webFieldUnknown))  // first frames of the page: not checked yet

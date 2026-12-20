@@ -3,6 +3,7 @@ import Foundation
 import FreefallCore
 
 public struct SessionConfig {
+    public var talkChord: Shortcut? = nil
     public var brainURL = URL(string: Freefall.defaultBrainURL)!
     /// Background (acting, pointer untouched) by default; Dry-run on request.
     public var mode: InputMode = .background
@@ -30,18 +31,17 @@ public struct SessionConfig {
     public var captureEnabled = true
     /// Without an overlay (freefall-client), confirmations are answered by this policy.
     public var autoConfirm: Bool? = nil
-    public var staleMs: Double = 1500
+    public var staleMs: Double = StaleTargetPolicy.defaultMs
     /// The companion flies to each pointer or element action. It flies
     /// alongside the action: the action never waits for it to land.
     public var flyToTargets = true
     /// Stop a running command when the user touches the mouse or keyboard.
-    /// nil = by mode: on for drive and dry-run, off for background (the user
-    /// keeps working while Freefall acts inside another app; Esc twice still
-    /// stops everything).
+    /// Local Drive reserves takeover for double Escape or an explicit stop.
+    /// External Drive and Dry-run keep the existing input interruption policy.
     public var interruptOnUserInput: Bool? = nil
-    /// Guide never acts, so the user's own clicks (following the pointer)
-    /// never stop it.
-    public var interruptsOnInput: Bool { interruptOnUserInput ?? (mode != .background && mode != .guide) }
+    public var interruptsOnInput: Bool {
+        interruptOnUserInput ?? (mode == .dryRun || (mode == .drive && ownerToken == nil))
+    }
     /// How much pointer motion counts as a takeover (Settings > Safety).
     /// Applies in Drive and Dry-run; Background keeps Standard.
     public var pointerTolerance: PointerTolerance = .standard
@@ -215,7 +215,7 @@ public final class ClientSession {
         executor.restrictClicksToTarget = config.captureMode.restrictsClicks(targetApp: config.targetApp)
         simulation.targetApp = config.targetApp  // element commands check the target even in dry-run
         connection = BrainConnection(url: config.brainURL)
-        history = FrameHistory(staleMs: config.staleMs)
+        history = FrameHistory(staleMs: StaleTargetPolicy.defaultMs)
         let browser: () -> URL? = { [weak self] in
             guard let self, let target = self.config.targetApp else { return nil }
             let bound = self.capturer?.bound
@@ -287,6 +287,7 @@ public final class ClientSession {
         if config.inputTap || config.mode == .drive {
             let t = UserInputTap(clock: clock)
             t.tolerance = config.takeoverTolerance
+            t.talkChord = config.talkChord
             t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
             t.onDecision = { [weak self] d, _ in
                 DispatchQueue.main.async { self?.userInput(d) }
@@ -344,6 +345,9 @@ public final class ClientSession {
         var data = (try? JSONValue.from(create)) ?? [:]
         if case .object(var o) = data {
             o["drive_consent"] = .bool(config.driveConsent)
+            if config.ownerToken != nil {
+                o["stale_target_ms"] = .number(StaleTargetPolicy.validated(config.staleMs))
+            }
             if let token = config.ownerToken {
                 // Prove the token without sending it, and ask the brain to prove it too.
                 let nonce = BrainLaunch.newOwnerToken()
@@ -382,6 +386,8 @@ public final class ClientSession {
                 return false
             }
         }
+        history.staleMs = StaleTargetPolicy.negotiated(
+            requested: config.staleMs, accepted: c.stale_target_ms, owner: expectedBrainProof != nil)
         brainVerified = true
         if config.captureEnabled {
             startCapture()
@@ -403,6 +409,9 @@ public final class ClientSession {
                 self?.noteScreenFrame()
                 self?.sendFrame(f)
             }
+        }
+        if config.mode == .drive && config.driveConsent && brainVerified && expectedBrainProof != nil {
+            c.secureFields = { SecureFieldMask.shared.verdict($0, requireWebCheck: false) }
         }
         c.seq = max(c.seq, lastFrameSeq)
         return c
@@ -580,6 +589,7 @@ public final class ClientSession {
 
     /// Push to talk pressed (not Live, which streams continuously).
     public func beginTalk() {
+        tap?.talkBegan()
         talk.begin(keeping: config.onDeviceSpeech != nil)
     }
 
@@ -587,6 +597,7 @@ public final class ClientSession {
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
     public func endAudio() {
+        tap?.talkEnded()
         talk.end()
         let p = Displays.pointer
         send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
@@ -1244,7 +1255,10 @@ public final class ClientSession {
         // own frame: a screen that changed since is not a reason to fail it
         // (public #938).
         let readsItsFrame: Bool = { if case .inspect = command { return true } else { return false } }()
-        if !readsItsFrame, let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
+        let mode = cmd.mode.flatMap(InputMode.init(rawValue:)) ?? config.mode
+        if StaleTargetPolicy.requiresCheck(owner: brainVerified && expectedBrainProof != nil, mode: mode),
+           !readsItsFrame, let pt = command.point,
+           history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
             finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
             return
         }

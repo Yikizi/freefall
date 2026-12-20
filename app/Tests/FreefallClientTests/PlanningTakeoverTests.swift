@@ -4,6 +4,31 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct PlanningTakeoverTests {
+    @MainActor @Test func localDriveOnlyDoubleEscapeStops() {
+        var config = SessionConfig()
+        config.mode = .drive
+        config.driveConsent = true
+        config.captureEnabled = false
+        config.ownerToken = "test-only"
+        let s = ClientSession(config: config)
+        s.brainVerified = true
+        let tap = UserInputTap(clock: s.clock)
+        tap.agentBusy = { s.acceptsTakeover }
+        tap.onDecision = { d, _ in s.userInput(d) }
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Thinking"]))
+        #expect(!s.acceptsTakeover)
+        for i in 0..<8 {
+            tap.handle(.init(kind: .mouseMove, time: Double(i) / 100, x: Double(i) * 50, y: 1))
+        }
+        for kind in [ObservedInput.Kind.keyDown, .keyUp, .mouseDown, .mouseUp, .mouseDrag, .scroll, .flagsChanged] {
+            tap.handle(.init(kind: kind, keyCode: 0, time: 0.3))
+        }
+        tap.handle(.init(kind: .keyDown, keyCode: 53, time: 1))
+        #expect(!s.stopped && s.connection.sentEvents == 0)
+        tap.handle(.init(kind: .keyDown, keyCode: 53, time: 1.3))
+        #expect(s.stopped && s.connection.sentEvents == 1)
+    }
+
     @MainActor @Test func stopPendingPlanningBeforeTheFirstCommand() {
         var cfg = SessionConfig()
         cfg.mode = .drive

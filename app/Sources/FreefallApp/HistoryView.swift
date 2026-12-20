@@ -46,6 +46,15 @@ struct HistoryView: View {
             }
             .searchable(text: $query, placement: .sidebar, prompt: "Search tasks")
             .navigationSplitViewColumnWidth(230)
+            .safeAreaInset(edge: .bottom) {
+                Button("Archive history") {
+                    state.archiveHistory()
+                    selection = nil
+                }
+                .disabled(!state.canArchiveHistory)
+                .help("Clear finished tasks from History and Recent; keep their logs in an archive.")
+                .padding(10)
+            }
         } detail: {
             if let t = Self.detailTask(from: state.tasks, matching: query, selection: selection) {
                 detail(t)

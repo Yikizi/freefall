@@ -96,3 +96,19 @@ private func step(_ id: String, _ line: String) -> Step {
     #expect(!tasks.contains { $0.id == "stale" })
     #expect(tasks.contains { $0.title == "B" && $0.state == "active" })
 }
+
+@Test func reconciliationStopsOnlyOrphanedTasks() {
+    let start = Date(timeIntervalSince1970: 1000)
+    let now = start.addingTimeInterval(10)
+    let tasks = [
+        TaskRecord(id: "old", run: "old/1", title: "Orphan", state: "active", started: start, mode: "guide"),
+        TaskRecord(id: "queued", run: "old/2", title: "Orphan", state: "queued", started: start, mode: "guide"),
+        TaskRecord(id: "current", run: "new/1", title: "Running", state: "active", started: start, mode: "guide"),
+        TaskRecord(id: "done", run: "old/3", title: "Done", state: "done", started: start, ended: start, mode: "guide")
+    ]
+    let fixed = TaskBook.reconcile(tasks, session: "new", now: now)
+    #expect(fixed.map(\.state) == ["stopped", "stopped", "active", "done"])
+    #expect(fixed[0].ended == now && !fixed[0].notes.isEmpty)
+    #expect(fixed[2] == tasks[2] && fixed[3] == tasks[3])
+    #expect(TaskBook.reconcile(tasks, session: nil, now: now).map(\.state) == ["stopped", "stopped", "stopped", "done"])
+}

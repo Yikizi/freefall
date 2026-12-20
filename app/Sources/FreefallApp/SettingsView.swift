@@ -138,16 +138,31 @@ struct SettingsView: View {
             Toggle(isOn: $state.driveConsent) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Allow Drive mode")
-                    Text("Drive uses your real mouse and keyboard. Press Esc twice to stop.").font(T.callout).foregroundStyle(P.ink2)
+                    Text("Local Drive continues during your input and can share unchecked web pages. Sensitive content may be visible. Press Esc twice to stop.").font(T.callout).foregroundStyle(P.ink2)
                 }
             }
             LabeledContent("Stop") { Text("Esc twice, always on").foregroundStyle(P.ink2) }
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text("Stale target timeout (non-Drive)")
+                    Spacer()
+                    Text(String(format: "%.1f s", state.staleTargetSeconds))
+                        .monospacedDigit().foregroundStyle(P.ink2)
+                }
+                Slider(value: $state.staleTargetSeconds, in: 1.5...10, step: 0.5)
+                HStack {
+                    Button("Strict (1.5 s)") { state.staleTargetSeconds = 1.5 }
+                    Button("Relaxed (5 s)") { state.staleTargetSeconds = 5 }
+                }
+                Text("Local Drive does not reject older screen coordinates. Other modes use this timeout on the next connection to this app's own brain.")
+                    .font(T.callout).foregroundStyle(P.ink2)
+            }
             VStack(alignment: .leading, spacing: 4) {
                 Picker("Pointer tolerance", selection: $state.pointerTolerance) {
                     ForEach(PointerTolerance.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.segmented)
-                Text(state.pointerTolerance.note + " Used in Drive and Dry-run.").font(T.callout).foregroundStyle(P.ink2)
+                Text(state.pointerTolerance.note + " Used in Dry-run and external Drive.").font(T.callout).foregroundStyle(P.ink2)
             }
         }
     }

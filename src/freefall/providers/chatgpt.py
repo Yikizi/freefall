@@ -28,8 +28,8 @@ What Freefall does and does not do here:
   provider. If Codex starts any other tool, the turn is interrupted and the
   step fails closed.
 
-Each `stream()` call is one ephemeral thread with one turn: the brain sends a
-fresh system prompt and context every turn, so no history is kept in Codex.
+Drive planning reuses one in-memory thread per task. Ordinary stream calls
+(including outcome reviews) stay independent. No disk resume.
 One app-server process is shared per event loop and binary.
 """
 
@@ -766,6 +766,64 @@ class ChatGPTProvider:
         self.turn_timeout_s = turn_timeout_s
         self.timing = StreamTiming()
 
+        self._task_thread = None
+        self.task_turns = 0
+        self.task_threads = 0
+        self.task_event = None
+        self._pending_stop = None
+
+    def _thread_event(self, reason):
+        if self.task_event:
+            self.task_event("planner_thread", reason=reason, thread_number=self.task_threads,
+                            planner_turn=self.task_turns)
+
+    async def _finish_interrupted(self, client, thread_id, turn_id, queue):
+        # Drain the previous turn before accepting a new one. Never dispatch
+        # tool calls that arrived after the planner discarded its response.
+        try:
+            async with asyncio.timeout(5):
+                sent = False
+                while True:
+                    if queue.empty() and not sent:
+                        sent = True
+                        try:
+                            await client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=2)
+                        except ProviderError:
+                            self._thread_event("interrupt_ack_missing")
+                    msg = await queue.get()
+                    if msg is None:
+                        return
+                    if "id" in msg:
+                        await self._deny(client, msg)
+                    params = msg.get("params") or {}
+                    if msg.get("method") == "turn/completed" and (
+                        (params.get("turn") or {}).get("id") or params.get("turnId")
+                    ) == turn_id:
+                        return
+        except (TimeoutError, ProviderError, OSError):
+            self._thread_event("interrupt_drain_timeout")
+        finally:
+            client.unsubscribe(thread_id)
+
+    async def _join_stop(self):
+        if self._pending_stop is not None:
+            await asyncio.shield(self._pending_stop)
+            self._pending_stop = None
+
+    def plan_stream(self, *args, **kwargs):
+        return self.stream(*args, **kwargs, _planning=True)
+
+    async def end_task_thread(self, reason="task_end"):
+        await self._join_stop()
+        if self._task_thread:
+            self._thread_event(reason)
+        old, self._task_thread = self._task_thread, None
+        if old is not None and not old[0].closed:
+            try:
+                await old[0].request("thread/unsubscribe", {"threadId": old[1]}, timeout=2)
+            except (ProviderError, TimeoutError, OSError):
+                pass
+
     def _launch(self) -> list[str]:
         if self._argv is None:
             if not self.codex_bin:
@@ -811,14 +869,38 @@ class ChatGPTProvider:
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
+        _planning: bool = False,
     ) -> AsyncIterator[str]:
         self.timing = StreamTiming()
         client = await self._client()
         instructions, items = build_input(messages, images)
-        started = await client.request("thread/start", self._thread_params(instructions))
-        thread_id = str(((started or {}).get("thread") or {}).get("id") or "")
-        if not thread_id:
-            raise ProviderError("Codex thread/start returned no thread id")
+        if _planning:
+            instructions += (
+                "\nThis thread continues across turns of one task. Treat the newest screen and feedback "
+                "as current. Prior commands are proposals until confirmed. When a retry or reset changes "
+                "the state, discard obsolete observations and re-check. Keep concise progress notes "
+                "for context compaction. Use available apps resourcefully within the user's permissions."
+            )
+            await self._join_stop()
+            if self._task_thread and self._task_thread[0] is not client:
+                await self.end_task_thread("client_changed")
+            elif self._task_thread and self._task_thread[2] != instructions:
+                await self.end_task_thread("instructions_changed")
+        new_thread = not (_planning and self._task_thread)
+        if not new_thread:
+            thread_id = self._task_thread[1]
+        else:
+            started = await client.request("thread/start", self._thread_params(instructions))
+            thread_id = str(((started or {}).get("thread") or {}).get("id") or "")
+            if not thread_id:
+                raise ProviderError("Codex thread/start returned no thread id")
+            if _planning:
+                self._task_thread = (client, thread_id, instructions)
+                self.task_threads += 1
+        if _planning:
+            self.task_turns += 1
+            if new_thread:
+                self._thread_event("started")
         queue = client.subscribe(thread_id)
         turn_id = ""
         finished = False
@@ -857,6 +939,10 @@ class ChatGPTProvider:
                     )
                 method = msg.get("method")
                 params = msg.get("params") or {}
+                if _planning and turn_id and params.get("turnId") not in (None, turn_id):
+                    if "id" in msg:
+                        await self._deny(client, msg)
+                    continue
                 if "id" in msg:  # a request from Codex
                     if method == "item/tool/call" and params.get("tool") == TOOL_NAME and not params.get("namespace"):
                         call = str(params.get("callId") or "")
@@ -914,8 +1000,13 @@ class ChatGPTProvider:
                     # delivered twice is caught by its callId above.
                     text = []
                 elif method == "turn/completed":
-                    finished = True
                     t = params.get("turn") or {}
+                    if _planning and t.get("id") not in (None, turn_id):
+                        continue
+                    finished = True
+                    if _planning and t.get("status") == "interrupted":
+                        self._thread_event("server_interrupted_kept")
+                        return
                     if t.get("status") == "failed":
                         err = t.get("error") or {}
                         raise ProviderError(codex_error("Codex turn failed", err, self.model))
@@ -928,8 +1019,14 @@ class ChatGPTProvider:
         except TimeoutError as exc:
             raise ProviderError(f"the Codex turn took longer than {self.turn_timeout_s:.0f} s") from exc
         finally:
-            client.unsubscribe(thread_id)
-            if turn_id and not finished and not client.closed:
+            if _planning and turn_id and not finished and not client.closed:
+                self._thread_event("stream_interrupted_kept")
+                self._pending_stop = asyncio.create_task(
+                    self._finish_interrupted(client, thread_id, turn_id, queue)
+                )
+            else:
+                client.unsubscribe(thread_id)
+            if not _planning and turn_id and not finished and not client.closed:
                 # Stopped (Esc twice, a new utterance, an error): stop Codex too.
                 # Fire and forget, so cancellation is never held up.
                 try:
